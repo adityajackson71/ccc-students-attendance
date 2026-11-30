@@ -10,8 +10,6 @@ const { rateLimit } = require('express-rate-limit');
 const { Firestore, FieldValue } = require('@google-cloud/firestore');
 const crypto = require('node:crypto');
 
-const MAX_ADMIN_DEVICES = 10;
-
 const required = ['JWT_SECRET', 'TEACHER_PASSWORD_HASH', 'ADMIN_SETUP_CODE', 'FIREBASE_SERVICE_ACCOUNT'];
 
 for (const key of required) {
@@ -73,7 +71,7 @@ app.use(cors({
 
     return cb(new Error('Origin not allowed'));
   },
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
   allowedHeaders: [
     'Content-Type',
     'Authorization',
@@ -408,7 +406,7 @@ app.post('/api/admin/enroll-device', loginLimiter, async (req, res) => {
 
       const devices = adminDeviceList(data);
 
-      if (devices.length >= MAX_ADMIN_DEVICES) {
+      if (devices.length >= 10) {
         outcome = 'limit';
         return;
       }
@@ -564,7 +562,7 @@ app.post('/api/admin/device-invites', auth, adminOnly, async (_req, res) => {
       return;
     }
 
-    if (devices.length >= MAX_ADMIN_DEVICES) {
+    if (devices.length >= 10) {
       outcome = 'limit';
       return;
     }
@@ -600,7 +598,7 @@ app.post('/api/admin/device-invites', auth, adminOnly, async (_req, res) => {
     inviteCode: code,
     expiresIn: 600,
     remainingSlots:
-      MAX_ADMIN_DEVICES - (await sysRef.get()).data().adminDevices.length
+      10 - (await sysRef.get()).data().adminDevices.length
   });
 });
 
@@ -1059,6 +1057,36 @@ app.post('/api/admin/classes', auth, adminOnly, async (req, res) => {
   });
 });
 
+// Rename class without changing its ID, student roster, or attendance history.
+app.patch('/api/admin/classes/:id', auth, adminOnly, async (req, res) => {
+  const id = clean(req.params.id, 128);
+  const name = clean(req.body?.name, 60);
+
+  if (!name) {
+    return res.status(400).json({ error: 'Class name is required.' });
+  }
+
+  const ref = db.collection('classes').doc(id);
+  const snap = await ref.get();
+  if (!snap.exists) {
+    return res.status(404).json({ error: 'Class not found.' });
+  }
+
+  await ref.update({ name, updatedAt: new Date().toISOString() });
+
+  const attendance = await db.collection('attendance')
+    .where('classId', '==', id).get();
+  for (let start = 0; start < attendance.docs.length; start += 400) {
+    const batch = db.batch();
+    attendance.docs.slice(start, start + 400).forEach(doc => {
+      batch.set(doc.ref, { className: name }, { merge: true });
+    });
+    await batch.commit();
+  }
+
+  res.json({ ok: true, id, name, preservedAttendance: attendance.size });
+});
+
 // Delete class and current student roster.
 // Historical attendance documents are preserved.
 app.delete('/api/admin/classes/:id', auth, adminOnly, async (req, res) => {
@@ -1182,6 +1210,36 @@ app.post('/api/admin/students', auth, adminOnly, async (req, res) => {
     classId,
     order
   });
+});
+
+// Rename student while keeping the same ID, photo, class, order, and attendance history.
+app.patch('/api/admin/students/:id', auth, adminOnly, async (req, res) => {
+  const id = clean(req.params.id, 128);
+  const name = clean(req.body?.name, 80);
+
+  if (!name) {
+    return res.status(400).json({ error: 'Student name is required.' });
+  }
+
+  const ref = db.collection('students').doc(id);
+  const snap = await ref.get();
+  if (!snap.exists) {
+    return res.status(404).json({ error: 'Student not found.' });
+  }
+
+  await ref.update({ name, updatedAt: new Date().toISOString() });
+
+  const attendance = await db.collection('attendance')
+    .where('studentId', '==', id).get();
+  for (let start = 0; start < attendance.docs.length; start += 400) {
+    const batch = db.batch();
+    attendance.docs.slice(start, start + 400).forEach(doc => {
+      batch.set(doc.ref, { studentName: name }, { merge: true });
+    });
+    await batch.commit();
+  }
+
+  res.json({ ok: true, id, name, preservedAttendance: attendance.size });
 });
 
 // Delete student while preserving attendance history
