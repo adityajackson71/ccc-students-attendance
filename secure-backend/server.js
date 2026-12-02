@@ -1,4 +1,3 @@
-
 'use strict';
 
 const express = require('express');
@@ -71,7 +70,7 @@ app.use(cors({
 
     return cb(new Error('Origin not allowed'));
   },
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   allowedHeaders: [
     'Content-Type',
     'Authorization',
@@ -910,6 +909,16 @@ app.delete('/api/admin/students/:id/photo', auth, adminOnly, async (req, res) =>
   res.json({
     ok: true
   });
+});
+
+// Get attendance records for every class on one date (used by all-class reports).
+app.get('/api/attendance/all', auth, async (req, res) => {
+  const date = clean(req.query.date, 10);
+  if (!validDate(date)) {
+    return res.status(400).json({ error: 'Choose a date within the latest 30 days.' });
+  }
+  const snap = await db.collection('attendance').where('date', '==', date).get();
+  res.json({ records: snap.docs.map(d => ({ id: d.id, ...d.data() })) });
 });
 
 // Get attendance
