@@ -70,7 +70,7 @@ app.use(cors({
 
     return cb(new Error('Origin not allowed'));
   },
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: [
     'Content-Type',
     'Authorization',
@@ -126,9 +126,15 @@ const validDate = s =>
   })() &&
   s <= today();
 
-function tokenFor(role, name) {
+function tokenFor(role, name, deviceId = null) {
+  const payload = { role, name };
+
+  if (role === 'admin' && deviceId) {
+    payload.deviceId = deviceId;
+  }
+
   return jwt.sign(
-    { role, name },
+    payload,
     process.env.JWT_SECRET,
     {
       expiresIn: role === 'admin' ? '2h' : '8h',
@@ -137,7 +143,7 @@ function tokenFor(role, name) {
   );
 }
 
-function auth(req, res, next) {
+async function auth(req, res, next) {
   const h = req.headers.authorization || '';
 
   try {
@@ -153,9 +159,25 @@ function auth(req, res, next) {
       }
     );
 
-    next();
+    if (req.session.role === 'admin') {
+      if (!req.session.deviceId) {
+        throw new Error('admin device missing');
+      }
+
+      const snap = await sysRef.get();
+      const data = snap.exists ? snap.data() : {};
+
+      const stillRegistered = adminDeviceList(data)
+        .some(device => device.id === req.session.deviceId);
+
+      if (!stillRegistered) {
+        throw new Error('admin device revoked');
+      }
+    }
+
+    return next();
   } catch {
-    res.status(401).json({
+    return res.status(401).json({
       error: 'Please sign in again.'
     });
   }
@@ -357,7 +379,7 @@ app.post('/api/auth/admin', loginLimiter, async (req, res) => {
   }
 
   res.json({
-    token: tokenFor('admin', name),
+    token: tokenFor('admin', name, deviceId),
     role: 'admin',
     name,
     expiresIn: 7200
@@ -495,20 +517,18 @@ app.post('/api/admin/enroll-device', loginLimiter, async (req, res) => {
     )
   ) {
     return res.status(403).json({
-      error: 'A valid invitation code is required for initial setup.'
+      error: 'A valid invitation or owner recovery code is required.'
     });
   }
 
-  let outcome = 'ok';
+  let recovered = false;
 
   await db.runTransaction(async tx => {
     const snap = await tx.get(sysRef);
     const data = snap.exists ? snap.data() : {};
+    const existingDevices = adminDeviceList(data);
 
-    if (adminDeviceList(data).length || data.setupCodeUsed) {
-      outcome = 'already';
-      return;
-    }
+    recovered = existingDevices.length > 0 || data.setupCodeUsed === true;
 
     tx.set(sysRef, {
       adminDevices: [{
@@ -516,24 +536,24 @@ app.post('/api/admin/enroll-device', loginLimiter, async (req, res) => {
         publicJwk,
         deviceName,
         enrolledAt: new Date().toISOString(),
-        enrolledBy: name
+        enrolledBy: name,
+        isPrimary: true
       }],
+      adminInvites: [],
       setupCodeUsed: true,
-      securityVersion: 2
+      securityVersion: 2,
+      ...(recovered ? { adminRecoveryAt: new Date().toISOString() } : {})
     }, {
       merge: true
     });
   });
 
-  if (outcome === 'already') {
-    return res.status(409).json({
-      error: 'Initial admin device is already registered. Use an invitation from that device.'
-    });
-  }
-
   res.status(201).json({
     ok: true,
-    message: 'First admin device registered.',
+    recovered,
+    message: recovered
+      ? 'Admin recovery successful. Previous admin devices have been revoked.'
+      : 'First admin device registered.',
     deviceId
   });
 });
@@ -914,11 +934,23 @@ app.delete('/api/admin/students/:id/photo', auth, adminOnly, async (req, res) =>
 // Get attendance records for every class on one date (used by all-class reports).
 app.get('/api/attendance/all', auth, async (req, res) => {
   const date = clean(req.query.date, 10);
+
   if (!validDate(date)) {
-    return res.status(400).json({ error: 'Choose a date within the latest 30 days.' });
+    return res.status(400).json({
+      error: 'Choose a date within the latest 30 days.'
+    });
   }
-  const snap = await db.collection('attendance').where('date', '==', date).get();
-  res.json({ records: snap.docs.map(d => ({ id: d.id, ...d.data() })) });
+
+  const snap = await db.collection('attendance')
+    .where('date', '==', date)
+    .get();
+
+  res.json({
+    records: snap.docs.map(d => ({
+      id: d.id,
+      ...d.data()
+    }))
+  });
 });
 
 // Get attendance
@@ -1072,28 +1104,49 @@ app.patch('/api/admin/classes/:id', auth, adminOnly, async (req, res) => {
   const name = clean(req.body?.name, 60);
 
   if (!name) {
-    return res.status(400).json({ error: 'Class name is required.' });
+    return res.status(400).json({
+      error: 'Class name is required.'
+    });
   }
 
   const ref = db.collection('classes').doc(id);
   const snap = await ref.get();
+
   if (!snap.exists) {
-    return res.status(404).json({ error: 'Class not found.' });
+    return res.status(404).json({
+      error: 'Class not found.'
+    });
   }
 
-  await ref.update({ name, updatedAt: new Date().toISOString() });
+  await ref.update({
+    name,
+    updatedAt: new Date().toISOString()
+  });
 
   const attendance = await db.collection('attendance')
-    .where('classId', '==', id).get();
+    .where('classId', '==', id)
+    .get();
+
   for (let start = 0; start < attendance.docs.length; start += 400) {
     const batch = db.batch();
+
     attendance.docs.slice(start, start + 400).forEach(doc => {
-      batch.set(doc.ref, { className: name }, { merge: true });
+      batch.set(doc.ref, {
+        className: name
+      }, {
+        merge: true
+      });
     });
+
     await batch.commit();
   }
 
-  res.json({ ok: true, id, name, preservedAttendance: attendance.size });
+  res.json({
+    ok: true,
+    id,
+    name,
+    preservedAttendance: attendance.size
+  });
 });
 
 // Delete class and current student roster.
@@ -1227,28 +1280,49 @@ app.patch('/api/admin/students/:id', auth, adminOnly, async (req, res) => {
   const name = clean(req.body?.name, 80);
 
   if (!name) {
-    return res.status(400).json({ error: 'Student name is required.' });
+    return res.status(400).json({
+      error: 'Student name is required.'
+    });
   }
 
   const ref = db.collection('students').doc(id);
   const snap = await ref.get();
+
   if (!snap.exists) {
-    return res.status(404).json({ error: 'Student not found.' });
+    return res.status(404).json({
+      error: 'Student not found.'
+    });
   }
 
-  await ref.update({ name, updatedAt: new Date().toISOString() });
+  await ref.update({
+    name,
+    updatedAt: new Date().toISOString()
+  });
 
   const attendance = await db.collection('attendance')
-    .where('studentId', '==', id).get();
+    .where('studentId', '==', id)
+    .get();
+
   for (let start = 0; start < attendance.docs.length; start += 400) {
     const batch = db.batch();
+
     attendance.docs.slice(start, start + 400).forEach(doc => {
-      batch.set(doc.ref, { studentName: name }, { merge: true });
+      batch.set(doc.ref, {
+        studentName: name
+      }, {
+        merge: true
+      });
     });
+
     await batch.commit();
   }
 
-  res.json({ ok: true, id, name, preservedAttendance: attendance.size });
+  res.json({
+    ok: true,
+    id,
+    name,
+    preservedAttendance: attendance.size
+  });
 });
 
 // Delete student while preserving attendance history
