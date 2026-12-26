@@ -60,9 +60,11 @@ app.use(cors({
   origin(origin, cb) {
     console.log('Browser origin received:', origin);
 
-    if (!origin && process.env.NODE_ENV !== 'production') {
-      return cb(null, true);
-    }
+    // Allow direct requests without an Origin header.
+  // This does not allow arbitrary browser origins.
+if (!origin) {
+  return cb(null, true);
+}
 
     if (origins.length > 0 && origins.includes(origin)) {
       return cb(null, true);
