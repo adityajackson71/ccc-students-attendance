@@ -1,3 +1,4 @@
+
 'use strict';
 
 const express = require('express');
@@ -9,7 +10,12 @@ const { rateLimit } = require('express-rate-limit');
 const { Firestore, FieldValue } = require('@google-cloud/firestore');
 const crypto = require('node:crypto');
 
-const required = ['JWT_SECRET', 'TEACHER_PASSWORD_HASH', 'ADMIN_SETUP_CODE', 'FIREBASE_SERVICE_ACCOUNT'];
+const required = [
+  'JWT_SECRET',
+  'TEACHER_PASSWORD_HASH',
+  'ADMIN_SETUP_CODE',
+  'FIREBASE_SERVICE_ACCOUNT'
+];
 
 for (const key of required) {
   if (!process.env[key]) {
@@ -61,10 +67,10 @@ app.use(cors({
     console.log('Browser origin received:', origin);
 
     // Allow direct requests without an Origin header.
-  // This does not allow arbitrary browser origins.
-if (!origin) {
-  return cb(null, true);
-}
+    // This does not allow arbitrary browser origins.
+    if (!origin) {
+      return cb(null, true);
+    }
 
     if (origins.length > 0 && origins.includes(origin)) {
       return cb(null, true);
@@ -1324,6 +1330,76 @@ app.patch('/api/admin/students/:id', auth, adminOnly, async (req, res) => {
     id,
     name,
     preservedAttendance: attendance.size
+  });
+});
+
+// NEW: Save or update a student's guardian WhatsApp number.
+// Admin only. An empty number clears the saved number.
+app.put('/api/admin/students/:id/guardian-phone', auth, adminOnly, async (req, res) => {
+  const id = clean(req.params.id, 128);
+
+  if (typeof req.body?.guardianPhone !== 'string') {
+    return res.status(400).json({
+      error: 'Guardian WhatsApp number is required.'
+    });
+  }
+
+  let phone = req.body.guardianPhone.trim();
+
+  // Remove spaces, brackets and hyphens.
+  phone = phone.replace(/[\s()-]/g, '');
+
+  // Empty value means remove the saved number.
+  if (phone === '') {
+    const ref = db.collection('students').doc(id);
+    const snap = await ref.get();
+
+    if (!snap.exists) {
+      return res.status(404).json({
+        error: 'Student not found.'
+      });
+    }
+
+    await ref.update({
+      guardianPhone: '',
+      guardianPhoneUpdatedAt: new Date().toISOString()
+    });
+
+    return res.json({
+      ok: true,
+      guardianPhone: ''
+    });
+  }
+
+  // Accept international numbers with 8 to 15 digits.
+  if (!/^\+?[1-9]\d{7,14}$/.test(phone)) {
+    return res.status(400).json({
+      error: 'Enter a valid WhatsApp number with country code, for example +919876543210.'
+    });
+  }
+
+  // Add + if the number was entered without it.
+  if (!phone.startsWith('+')) {
+    phone = '+' + phone;
+  }
+
+  const ref = db.collection('students').doc(id);
+  const snap = await ref.get();
+
+  if (!snap.exists) {
+    return res.status(404).json({
+      error: 'Student not found.'
+    });
+  }
+
+  await ref.update({
+    guardianPhone: phone,
+    guardianPhoneUpdatedAt: new Date().toISOString()
+  });
+
+  res.json({
+    ok: true,
+    guardianPhone: phone
   });
 });
 
