@@ -1,7 +1,8 @@
-
 'use strict';
 
 const express = require('express');
+require('express-async-errors');
+
 const cors = require('cors');
 const helmet = require('helmet');
 const bcrypt = require('bcryptjs');
@@ -9,6 +10,10 @@ const jwt = require('jsonwebtoken');
 const { rateLimit } = require('express-rate-limit');
 const { Firestore, FieldValue } = require('@google-cloud/firestore');
 const crypto = require('node:crypto');
+
+// ======================================================
+// ENVIRONMENT VALIDATION
+// ======================================================
 
 const required = [
   'JWT_SECRET',
@@ -36,6 +41,10 @@ try {
   throw new Error('FIREBASE_SERVICE_ACCOUNT must contain valid JSON.');
 }
 
+// ======================================================
+// FIRESTORE
+// ======================================================
+
 const db = new Firestore({
   projectId: serviceAccount.project_id,
   credentials: {
@@ -49,11 +58,19 @@ const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
+// ======================================================
+// SECURITY HEADERS
+// ======================================================
+
 app.use(helmet({
   crossOriginResourcePolicy: {
     policy: 'cross-origin'
   }
 }));
+
+// ======================================================
+// CORS
+// ======================================================
 
 const origins = (process.env.ALLOWED_ORIGINS || '')
   .split(',')
@@ -64,10 +81,6 @@ console.log('Allowed origins:', origins);
 
 app.use(cors({
   origin(origin, cb) {
-    console.log('Browser origin received:', origin);
-
-    // Allow direct requests without an Origin header.
-    // This does not allow arbitrary browser origins.
     if (!origin) {
       return cb(null, true);
     }
@@ -90,6 +103,10 @@ app.use(express.json({
   limit: '300kb'
 }));
 
+// ======================================================
+// RATE LIMITING
+// ======================================================
+
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 8,
@@ -109,9 +126,48 @@ const apiLimiter = rateLimit({
 
 app.use('/api', apiLimiter);
 
+// ======================================================
+// SECURITY DOCUMENT AND SHORT-LIVED CACHE
+// ======================================================
+
 const sysRef = db.collection('system').doc('security');
+
+let securityCache = null;
+let securityCacheExpiry = 0;
+
+const SECURITY_CACHE_MS = 15000;
+
+async function getSecurityData() {
+  if (
+    securityCache !== null &&
+    Date.now() < securityCacheExpiry
+  ) {
+    return securityCache;
+  }
+
+  const snap = await sysRef.get();
+
+  securityCache = snap.exists ? snap.data() : {};
+  securityCacheExpiry = Date.now() + SECURITY_CACHE_MS;
+
+  return securityCache;
+}
+
+function invalidateSecurityCache() {
+  securityCache = null;
+  securityCacheExpiry = 0;
+}
+
+// ======================================================
+// TEMPORARY LOGIN CHALLENGES
+// ======================================================
+
 const challenges = new Map();
 const MAX_CHALLENGES = 1000;
+
+// ======================================================
+// HELPERS
+// ======================================================
 
 const today = () =>
   new Date().toLocaleDateString('en-CA', {
@@ -123,16 +179,30 @@ const clean = (v, max = 100) =>
     ? v.trim().replace(/[<>\u0000-\u001f]/g, '').slice(0, max)
     : '';
 
-const validDate = s =>
-  /^\d{4}-\d{2}-\d{2}$/.test(s) &&
-  s >= (() => {
-    const d = new Date();
-    d.setDate(d.getDate() - 29);
-    return d.toLocaleDateString('en-CA', {
-      timeZone: 'Asia/Kolkata'
-    });
-  })() &&
-  s <= today();
+const validDate = s => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    return false;
+  }
+
+  const parsed = new Date(`${s}T00:00:00Z`);
+
+  if (
+    Number.isNaN(parsed.getTime()) ||
+    parsed.toISOString().slice(0, 10) !== s
+  ) {
+    return false;
+  }
+
+  const d = new Date();
+
+  d.setDate(d.getDate() - 29);
+
+  const earliest = d.toLocaleDateString('en-CA', {
+    timeZone: 'Asia/Kolkata'
+  });
+
+  return s >= earliest && s <= today();
+};
 
 function tokenFor(role, name, deviceId = null) {
   const payload = { role, name };
@@ -151,53 +221,6 @@ function tokenFor(role, name, deviceId = null) {
   );
 }
 
-async function auth(req, res, next) {
-  const h = req.headers.authorization || '';
-
-  try {
-    if (!h.startsWith('Bearer ')) {
-      throw new Error('missing');
-    }
-
-    req.session = jwt.verify(
-      h.slice(7),
-      process.env.JWT_SECRET,
-      {
-        issuer: 'ccc-attendance'
-      }
-    );
-
-    if (req.session.role === 'admin') {
-      if (!req.session.deviceId) {
-        throw new Error('admin device missing');
-      }
-
-      const snap = await sysRef.get();
-      const data = snap.exists ? snap.data() : {};
-
-      const stillRegistered = adminDeviceList(data)
-        .some(device => device.id === req.session.deviceId);
-
-      if (!stillRegistered) {
-        throw new Error('admin device revoked');
-      }
-    }
-
-    return next();
-  } catch {
-    return res.status(401).json({
-      error: 'Please sign in again.'
-    });
-  }
-}
-
-const adminOnly = (req, res, next) =>
-  req.session?.role === 'admin'
-    ? next()
-    : res.status(403).json({
-        error: 'Admin permission required.'
-      });
-
 async function verifySharedPassword(password) {
   if (
     typeof password !== 'string' ||
@@ -213,58 +236,9 @@ async function verifySharedPassword(password) {
   );
 }
 
-app.get('/', (_req, res) => {
-  res.json({
-    status: 'ok',
-    service: 'CCC Students Attendance secure API',
-    version: '1.0.0'
-  });
-});
-
-app.get('/health', (_req, res) => {
-  res.json({
-    ok: true
-  });
-});
-
-// Teacher login
-app.post('/api/auth/teacher', loginLimiter, async (req, res) => {
-  const name = clean(req.body?.name, 60);
-  const password = req.body?.password;
-
-  if (!name || !await verifySharedPassword(password)) {
-    return res.status(401).json({
-      error: 'Name or password is incorrect.'
-    });
-  }
-
-  res.json({
-    token: tokenFor('teacher', name),
-    role: 'teacher',
-    name,
-    expiresIn: 28800
-  });
-});
-
-// Admin login challenge
-app.post('/api/auth/challenge', loginLimiter, async (_req, res) => {
-  const challenge = crypto.randomBytes(32).toString('base64url');
-  const id = crypto.randomBytes(18).toString('base64url');
-
-  if (challenges.size >= MAX_CHALLENGES) {
-    challenges.delete(challenges.keys().next().value);
-  }
-
-  challenges.set(id, {
-    challenge,
-    expires: Date.now() + 120000
-  });
-
-  res.json({
-    challengeId: id,
-    challenge
-  });
-});
+// ======================================================
+// ADMIN DEVICE HELPERS
+// ======================================================
 
 function adminDeviceList(data) {
   if (Array.isArray(data?.adminDevices)) {
@@ -315,7 +289,129 @@ function hashInvite(code) {
     .digest('hex');
 }
 
-// Admin authentication
+// ======================================================
+// AUTHENTICATION
+// ======================================================
+
+async function auth(req, res, next) {
+  const h = req.headers.authorization || '';
+
+  if (!h.startsWith('Bearer ')) {
+    return res.status(401).json({
+      error: 'Please sign in again.'
+    });
+  }
+
+  try {
+    req.session = jwt.verify(
+      h.slice(7),
+      process.env.JWT_SECRET,
+      {
+        issuer: 'ccc-attendance'
+      }
+    );
+  } catch {
+    return res.status(401).json({
+      error: 'Please sign in again.'
+    });
+  }
+
+  if (req.session.role === 'admin') {
+    if (!req.session.deviceId) {
+      return res.status(401).json({
+        error: 'Please sign in again.'
+      });
+    }
+
+    const data = await getSecurityData();
+
+    const stillRegistered = adminDeviceList(data)
+      .some(device => device.id === req.session.deviceId);
+
+    if (!stillRegistered) {
+      return res.status(401).json({
+        error: 'This admin device is no longer registered.'
+      });
+    }
+  }
+
+  return next();
+}
+
+const adminOnly = (req, res, next) =>
+  req.session?.role === 'admin'
+    ? next()
+    : res.status(403).json({
+        error: 'Admin permission required.'
+      });
+
+// ======================================================
+// HEALTH CHECK
+// ======================================================
+
+app.get('/', (_req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'CCC Students Attendance secure API',
+    version: '2.0.0'
+  });
+});
+
+app.get('/health', (_req, res) => {
+  res.json({
+    ok: true
+  });
+});
+
+// ======================================================
+// TEACHER LOGIN
+// ======================================================
+
+app.post('/api/auth/teacher', loginLimiter, async (req, res) => {
+  const name = clean(req.body?.name, 60);
+  const password = req.body?.password;
+
+  if (!name || !await verifySharedPassword(password)) {
+    return res.status(401).json({
+      error: 'Name or password is incorrect.'
+    });
+  }
+
+  res.json({
+    token: tokenFor('teacher', name),
+    role: 'teacher',
+    name,
+    expiresIn: 28800
+  });
+});
+
+// ======================================================
+// ADMIN LOGIN CHALLENGE
+// ======================================================
+
+app.post('/api/auth/challenge', loginLimiter, async (_req, res) => {
+  const challenge = crypto.randomBytes(32).toString('base64url');
+  const id = crypto.randomBytes(18).toString('base64url');
+
+  if (challenges.size >= MAX_CHALLENGES) {
+    challenges.delete(challenges.keys().next().value);
+  }
+
+  challenges.set(id, {
+    challenge,
+    expires: Date.now() + 120000
+  });
+
+  res.json({
+    challengeId: id,
+    challenge
+  });
+});
+
+// ======================================================
+// ADMIN LOGIN
+// ======================================================
+
 app.post('/api/auth/admin', loginLimiter, async (req, res) => {
   const name = clean(req.body?.name, 60);
   const password = req.body?.password;
@@ -347,8 +443,7 @@ app.post('/api/auth/admin', loginLimiter, async (req, res) => {
     });
   }
 
-  const snap = await sysRef.get();
-  const data = snap.exists ? snap.data() : {};
+  const data = await getSecurityData();
 
   const device = adminDeviceList(data)
     .find(d => d.id === deviceId);
@@ -394,7 +489,10 @@ app.post('/api/auth/admin', loginLimiter, async (req, res) => {
   });
 });
 
-// Register admin device
+// ======================================================
+// REGISTER ADMIN DEVICE
+// ======================================================
+
 app.post('/api/admin/enroll-device', loginLimiter, async (req, res) => {
   const name = clean(req.body?.name, 60);
   const password = req.body?.password;
@@ -484,6 +582,8 @@ app.post('/api/admin/enroll-device', loginLimiter, async (req, res) => {
       });
     });
 
+    invalidateSecurityCache();
+
     if (outcome === 'limit') {
       return res.status(409).json({
         error: 'The maximum of 10 admin devices is already registered.'
@@ -536,7 +636,9 @@ app.post('/api/admin/enroll-device', loginLimiter, async (req, res) => {
     const data = snap.exists ? snap.data() : {};
     const existingDevices = adminDeviceList(data);
 
-    recovered = existingDevices.length > 0 || data.setupCodeUsed === true;
+    recovered =
+      existingDevices.length > 0 ||
+      data.setupCodeUsed === true;
 
     tx.set(sysRef, {
       adminDevices: [{
@@ -550,11 +652,15 @@ app.post('/api/admin/enroll-device', loginLimiter, async (req, res) => {
       adminInvites: [],
       setupCodeUsed: true,
       securityVersion: 2,
-      ...(recovered ? { adminRecoveryAt: new Date().toISOString() } : {})
+      ...(recovered
+        ? { adminRecoveryAt: new Date().toISOString() }
+        : {})
     }, {
       merge: true
     });
   });
+
+  invalidateSecurityCache();
 
   res.status(201).json({
     ok: true,
@@ -566,7 +672,10 @@ app.post('/api/admin/enroll-device', loginLimiter, async (req, res) => {
   });
 });
 
-// Create admin device invitation
+// ======================================================
+// CREATE ADMIN DEVICE INVITATION
+// ======================================================
+
 app.post('/api/admin/device-invites', auth, adminOnly, async (_req, res) => {
   const code = crypto.randomBytes(32).toString('hex');
 
@@ -577,6 +686,7 @@ app.post('/api/admin/device-invites', auth, adminOnly, async (_req, res) => {
   };
 
   let outcome = 'ok';
+  let remainingSlots = 0;
 
   await db.runTransaction(async tx => {
     const snap = await tx.get(sysRef);
@@ -607,7 +717,11 @@ app.post('/api/admin/device-invites', auth, adminOnly, async (_req, res) => {
     }, {
       merge: true
     });
+
+    remainingSlots = 10 - devices.length;
   });
+
+  invalidateSecurityCache();
 
   if (outcome === 'none') {
     return res.status(409).json({
@@ -624,15 +738,16 @@ app.post('/api/admin/device-invites', auth, adminOnly, async (_req, res) => {
   res.status(201).json({
     inviteCode: code,
     expiresIn: 600,
-    remainingSlots:
-      10 - (await sysRef.get()).data().adminDevices.length
+    remainingSlots
   });
 });
 
-// List admin devices
+// ======================================================
+// LIST ADMIN DEVICES
+// ======================================================
+
 app.get('/api/admin/devices', auth, adminOnly, async (_req, res) => {
-  const snap = await sysRef.get();
-  const data = snap.exists ? snap.data() : {};
+  const data = await getSecurityData();
 
   res.json({
     devices: adminDeviceList(data).map(({
@@ -649,12 +764,14 @@ app.get('/api/admin/devices', auth, adminOnly, async (_req, res) => {
   });
 });
 
-// Remove admin device
+// ======================================================
+// REMOVE ADMIN DEVICE
+// ======================================================
+
 app.delete('/api/admin/devices/:id', auth, adminOnly, async (req, res) => {
   const id = clean(req.params.id, 80);
 
-  const snap = await sysRef.get();
-  const data = snap.exists ? snap.data() : {};
+  const data = await getSecurityData();
 
   const currentId =
     clean(req.body?.currentDeviceId, 80) || 'legacy';
@@ -680,12 +797,17 @@ app.delete('/api/admin/devices/:id', auth, adminOnly, async (req, res) => {
     merge: true
   });
 
+  invalidateSecurityCache();
+
   res.json({
     ok: true
   });
 });
 
-// Class order
+// ======================================================
+// CLASS ORDER
+// ======================================================
+
 const CLASS_ORDER = [
   'class 4',
   'class 5',
@@ -707,7 +829,10 @@ const classRank = name => {
   return i < 0 ? 999 : i;
 };
 
-// Get classes
+// ======================================================
+// GET CLASSES
+// ======================================================
+
 app.get('/api/classes', auth, async (_req, res) => {
   const s = await db.collection('classes').get();
 
@@ -747,7 +872,10 @@ app.get('/api/classes', auth, async (_req, res) => {
   });
 });
 
-// Get students
+// ======================================================
+// GET STUDENTS
+// ======================================================
+
 app.get('/api/students', auth, async (req, res) => {
   let q = db.collection('students');
 
@@ -793,7 +921,10 @@ app.get('/api/students', auth, async (req, res) => {
   });
 });
 
-// Save manual class order
+// ======================================================
+// SAVE MANUAL CLASS ORDER
+// ======================================================
+
 app.put('/api/admin/order/classes', auth, adminOnly, async (req, res) => {
   const ids = Array.isArray(req.body?.ids)
     ? req.body.ids.map(x => clean(x, 128))
@@ -832,7 +963,10 @@ app.put('/api/admin/order/classes', auth, adminOnly, async (req, res) => {
   });
 });
 
-// Save manual student order
+// ======================================================
+// SAVE MANUAL STUDENT ORDER
+// ======================================================
+
 app.put('/api/admin/order/students', auth, adminOnly, async (req, res) => {
   const classId = clean(req.body?.classId, 128);
 
@@ -882,7 +1016,10 @@ app.put('/api/admin/order/students', auth, adminOnly, async (req, res) => {
   });
 });
 
-// Upload student photo
+// ======================================================
+// UPLOAD STUDENT PHOTO
+// ======================================================
+
 app.put('/api/admin/students/:id/photo', auth, adminOnly, async (req, res) => {
   const id = clean(req.params.id, 128);
   const photoData = req.body?.photoData;
@@ -916,7 +1053,10 @@ app.put('/api/admin/students/:id/photo', auth, adminOnly, async (req, res) => {
   });
 });
 
-// Delete student photo
+// ======================================================
+// DELETE STUDENT PHOTO
+// ======================================================
+
 app.delete('/api/admin/students/:id/photo', auth, adminOnly, async (req, res) => {
   const ref = db.collection('students')
     .doc(clean(req.params.id, 128));
@@ -939,7 +1079,10 @@ app.delete('/api/admin/students/:id/photo', auth, adminOnly, async (req, res) =>
   });
 });
 
-// Get attendance records for every class on one date (used by all-class reports).
+// ======================================================
+// GET ALL-CLASS ATTENDANCE FOR ONE DATE
+// ======================================================
+
 app.get('/api/attendance/all', auth, async (req, res) => {
   const date = clean(req.query.date, 10);
 
@@ -961,7 +1104,10 @@ app.get('/api/attendance/all', auth, async (req, res) => {
   });
 });
 
-// Get attendance
+// ======================================================
+// GET ATTENDANCE FOR ONE CLASS AND DATE
+// ======================================================
+
 app.get('/api/attendance', auth, async (req, res) => {
   const classId = clean(req.query.classId, 128);
   const date = clean(req.query.date, 10);
@@ -985,7 +1131,10 @@ app.get('/api/attendance', auth, async (req, res) => {
   });
 });
 
-// Mark attendance
+// ======================================================
+// MARK ATTENDANCE
+// ======================================================
+
 app.post('/api/attendance', auth, async (req, res) => {
   const classId = clean(req.body?.classId, 128);
   const studentId = clean(req.body?.studentId, 128);
@@ -1038,7 +1187,10 @@ app.post('/api/attendance', auth, async (req, res) => {
   });
 });
 
-// Undo attendance
+// ======================================================
+// UNDO ATTENDANCE
+// ======================================================
+
 app.delete('/api/attendance/:id', auth, async (req, res) => {
   const id = clean(req.params.id, 300);
   const ref = db.collection('attendance').doc(id);
@@ -1066,7 +1218,10 @@ app.delete('/api/attendance/:id', auth, async (req, res) => {
   });
 });
 
-// Create class
+// ======================================================
+// CREATE CLASS
+// ======================================================
+
 app.post('/api/admin/classes', auth, adminOnly, async (req, res) => {
   const name = clean(req.body?.name, 60);
 
@@ -1106,7 +1261,10 @@ app.post('/api/admin/classes', auth, adminOnly, async (req, res) => {
   });
 });
 
-// Rename class without changing its ID, student roster, or attendance history.
+// ======================================================
+// RENAME CLASS
+// ======================================================
+
 app.patch('/api/admin/classes/:id', auth, adminOnly, async (req, res) => {
   const id = clean(req.params.id, 128);
   const name = clean(req.body?.name, 60);
@@ -1131,34 +1289,21 @@ app.patch('/api/admin/classes/:id', auth, adminOnly, async (req, res) => {
     updatedAt: new Date().toISOString()
   });
 
-  const attendance = await db.collection('attendance')
-    .where('classId', '==', id)
-    .get();
-
-  for (let start = 0; start < attendance.docs.length; start += 400) {
-    const batch = db.batch();
-
-    attendance.docs.slice(start, start + 400).forEach(doc => {
-      batch.set(doc.ref, {
-        className: name
-      }, {
-        merge: true
-      });
-    });
-
-    await batch.commit();
-  }
+  // Historical attendance is intentionally preserved.
+  // The current class name is available from the classes collection.
 
   res.json({
     ok: true,
     id,
     name,
-    preservedAttendance: attendance.size
+    preservedAttendance: true
   });
 });
 
-// Delete class and current student roster.
-// Historical attendance documents are preserved.
+// ======================================================
+// DELETE CLASS
+// ======================================================
+
 app.delete('/api/admin/classes/:id', auth, adminOnly, async (req, res) => {
   const id = clean(req.params.id, 128);
 
@@ -1218,7 +1363,10 @@ app.delete('/api/admin/classes/:id', auth, adminOnly, async (req, res) => {
   });
 });
 
-// Add student
+// ======================================================
+// ADD STUDENT
+// ======================================================
+
 app.post('/api/admin/students', auth, adminOnly, async (req, res) => {
   const name = clean(req.body?.name, 80);
   const classId = clean(req.body?.classId, 128);
@@ -1282,7 +1430,10 @@ app.post('/api/admin/students', auth, adminOnly, async (req, res) => {
   });
 });
 
-// Rename student while keeping the same ID, photo, class, order, and attendance history.
+// ======================================================
+// RENAME STUDENT
+// ======================================================
+
 app.patch('/api/admin/students/:id', auth, adminOnly, async (req, res) => {
   const id = clean(req.params.id, 128);
   const name = clean(req.body?.name, 80);
@@ -1307,34 +1458,21 @@ app.patch('/api/admin/students/:id', auth, adminOnly, async (req, res) => {
     updatedAt: new Date().toISOString()
   });
 
-  const attendance = await db.collection('attendance')
-    .where('studentId', '==', id)
-    .get();
-
-  for (let start = 0; start < attendance.docs.length; start += 400) {
-    const batch = db.batch();
-
-    attendance.docs.slice(start, start + 400).forEach(doc => {
-      batch.set(doc.ref, {
-        studentName: name
-      }, {
-        merge: true
-      });
-    });
-
-    await batch.commit();
-  }
+  // Historical attendance snapshots are preserved.
+  // New attendance marks use the updated student name.
 
   res.json({
     ok: true,
     id,
     name,
-    preservedAttendance: attendance.size
+    preservedAttendance: true
   });
 });
 
-// NEW: Save or update a student's guardian WhatsApp number.
-// Admin only. An empty number clears the saved number.
+// ======================================================
+// SAVE GUARDIAN WHATSAPP NUMBER
+// ======================================================
+
 app.put('/api/admin/students/:id/guardian-phone', auth, adminOnly, async (req, res) => {
   const id = clean(req.params.id, 128);
 
@@ -1345,11 +1483,8 @@ app.put('/api/admin/students/:id/guardian-phone', auth, adminOnly, async (req, r
   }
 
   let phone = req.body.guardianPhone.trim();
-
-  // Remove spaces, brackets and hyphens.
   phone = phone.replace(/[\s()-]/g, '');
 
-  // Empty value means remove the saved number.
   if (phone === '') {
     const ref = db.collection('students').doc(id);
     const snap = await ref.get();
@@ -1371,14 +1506,12 @@ app.put('/api/admin/students/:id/guardian-phone', auth, adminOnly, async (req, r
     });
   }
 
-  // Accept international numbers with 8 to 15 digits.
   if (!/^\+?[1-9]\d{7,14}$/.test(phone)) {
     return res.status(400).json({
       error: 'Enter a valid WhatsApp number with country code, for example +919876543210.'
     });
   }
 
-  // Add + if the number was entered without it.
   if (!phone.startsWith('+')) {
     phone = '+' + phone;
   }
@@ -1403,7 +1536,10 @@ app.put('/api/admin/students/:id/guardian-phone', auth, adminOnly, async (req, r
   });
 });
 
-// Delete student while preserving attendance history
+// ======================================================
+// DELETE STUDENT
+// ======================================================
+
 app.delete('/api/admin/students/:id', auth, adminOnly, async (req, res) => {
   const id = clean(req.params.id, 128);
 
@@ -1417,10 +1553,6 @@ app.delete('/api/admin/students/:id', auth, adminOnly, async (req, res) => {
   }
 
   const data = snap.data();
-
-  const attendance = await db.collection('attendance')
-    .where('studentId', '==', id)
-    .get();
 
   const batch = db.batch();
 
@@ -1442,33 +1574,73 @@ app.delete('/api/admin/students/:id', auth, adminOnly, async (req, res) => {
 
   res.json({
     ok: true,
-    preservedAttendance: attendance.size
+    preservedAttendance: true
   });
 });
 
-// Admin summary
+// ======================================================
+// ADMIN SUMMARY - OPTIMIZED AGGREGATION COUNTS
+// ======================================================
+
 app.get('/api/admin/summary', auth, adminOnly, async (_req, res) => {
-  const [c, s, a] = await Promise.all([
-    db.collection('classes').get(),
-    db.collection('students').get(),
-    db.collection('attendance').get()
-  ]);
+  const [classesCount, studentsCount, attendanceCount] =
+    await Promise.all([
+      db.collection('classes').count().get(),
+      db.collection('students').count().get(),
+      db.collection('attendance').count().get()
+    ]);
 
   res.json({
-    classes: c.size,
-    students: s.size,
-    attendanceRecords: a.size
+    classes: classesCount.data().count,
+    students: studentsCount.data().count,
+    attendanceRecords: attendanceCount.data().count
   });
 });
 
-// Error handler
+// ======================================================
+// NOT FOUND
+// ======================================================
+
+app.use((req, res) => {
+  res.status(404).json({
+    error: 'API endpoint not found.'
+  });
+});
+
+// ======================================================
+// GLOBAL ERROR HANDLER
+// ======================================================
+
 app.use((err, _req, res, _next) => {
-  console.error('API error:', err.message);
+  console.error('API error:', {
+    message: err.message,
+    code: err.code || null
+  });
+
+  if (
+    err.code === 8 ||
+    err.code === 'RESOURCE_EXHAUSTED'
+  ) {
+    return res.status(503).json({
+      error: 'Firebase Firestore read quota exceeded. Please try again after the quota resets.',
+      code: 'FIRESTORE_QUOTA_EXCEEDED'
+    });
+  }
+
+  if (err.message === 'Origin not allowed') {
+    return res.status(403).json({
+      error: 'This website origin is not allowed.'
+    });
+  }
 
   res.status(500).json({
     error: 'Server error. Please try again.'
   });
 });
+
+// ======================================================
+// START SERVER
+// ======================================================
 
 const port = Number(process.env.PORT) || 10000;
 
